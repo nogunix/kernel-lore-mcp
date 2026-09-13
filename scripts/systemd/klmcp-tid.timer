@@ -1,0 +1,17 @@
+[Unit]
+Description=kernel-lore-mcp: hourly tid backfill cadence
+Documentation=https://github.com/mjbommar/kernel-lore-mcp/blob/main/docs/ops/update-cadence.md
+Requires=klmcp-tid.service
+
+[Timer]
+# :35 keeps the start off both the 04:30 daily rebuild and the :00/:05 sync
+# grid. The 04:35 run lands inside the --all window and is skipped by the
+# ExecCondition, which is correct: --all rebuilds tid itself.
+OnCalendar=*-*-* *:35:00
+RandomizedDelaySec=2m
+Persistent=true
+
+Unit=klmcp-tid.service
+
+[Install]
+WantedBy=timers.target

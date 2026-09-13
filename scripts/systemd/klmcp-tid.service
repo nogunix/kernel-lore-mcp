@@ -1,0 +1,68 @@
+[Unit]
+StartLimitBurst=4
+StartLimitIntervalSec=3600
+Description=kernel-lore-mcp: hourly tid-column backfill (thread queries)
+Documentation=https://github.com/mjbommar/kernel-lore-mcp/blob/main/docs/ops/update-cadence.md
+After=klmcp-sync.service
+
+[Service]
+# `kernel-lore-sync` leaves over.db's tid column NULL on every tick. Until
+# it is backfilled, lore_thread misses its indexed scan_eq(Tid) path and
+# falls back to a BFS over the whole metadata tier, which on a real corpus
+# blows the server's wall-clock cap — so thread queries fail against
+# exactly the mail a reader is most likely to ask about. With only the
+# daily klmcp-reindex run, that window is most of the working day.
+#
+# tid alone is cheap enough to run hourly (measured: 2m38s warm / 5m22s
+# cold for 7.25M rows); path_vocab and BM25 stay on klmcp-reindex.timer
+# because being a few generations stale there degrades gracefully instead
+# of failing outright.
+Type=oneshot
+User=kernel-lore-mcp
+Group=kernel-lore-mcp
+EnvironmentFile=/etc/kernel-lore-mcp/env
+
+# Both lock holders: a sync tick takes the writer lock for seconds, the
+# daily --all rebuild for tens of minutes (and does tid itself, so skipping
+# under it loses nothing). Match on ActiveState, not `is-active --quiet` —
+# a Type=oneshot unit reads "activating" while it runs, and is-active exits
+# non-zero for that, which would invert the guard. Longer writeup in
+# klmcp-reindex.service.
+ExecCondition=/bin/sh -c 'for u in klmcp-sync.service klmcp-reindex.service; do case "$(/usr/bin/systemctl show "$u" -p ActiveState --value)" in active|activating|reloading|deactivating) exit 1 ;; esac; done; exit 0'
+
+ExecStart=/usr/local/bin/kernel-lore-reindex --tier tid
+
+# Deliberately no `systemctl restart klmcp-mcp.service` here, unlike
+# klmcp-reindex: that restart exists for tantivy's cached BM25 reader. tid
+# is read straight out of over.db per query, and a running server picks the
+# backfill up with no restart. Restarting hourly would drop live MCP
+# sessions for nothing.
+
+Nice=15
+IOSchedulingClass=idle
+
+CPUQuota=400%
+# Measured peak for the backfill alone on a 7.25M-row corpus: 6.2G.
+MemoryMax=12G
+
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/var/lib/kernel-lore-mcp
+ReadOnlyPaths=/etc/kernel-lore-mcp
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+
+# The ExecCondition closes the common case, but a tick can still take the
+# lock in the race window between the check and the open. Retry once the
+# tick is done rather than leaving tid stale for another hour.
+Restart=on-failure
+RestartSec=120
+SuccessExitStatus=0

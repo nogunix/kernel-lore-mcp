@@ -17,6 +17,20 @@ Group=kernel-lore-mcp
 # KLMCP_MANIFEST_URL (default: lore.kernel.org/manifest.js.gz).
 EnvironmentFile=/etc/kernel-lore-mcp/env
 
+# klmcp-reindex holds the writer lock for tens of minutes and klmcp-tid
+# for a few, so with those timers installed a 5-minute tick lands inside a
+# rebuild regularly. A tick that hits the held flock exits 1, which systemd
+# records as a failure — enough of them to bury real faults in the journal.
+# An ExecCondition that exits 1-254 makes systemd skip the run and log a
+# condition miss instead; the next tick picks the work up.
+#
+# Match on ActiveState rather than `is-active --quiet`: both rebuild units
+# are Type=oneshot, so while they run their state is "activating", never
+# "active", and `is-active --quiet` exits non-zero for "activating" — a
+# negated is-active reads that as "idle, go ahead" and walks straight into
+# the held lock, which is the exact window the guard exists to cover.
+ExecCondition=/bin/sh -c 'for u in klmcp-reindex.service klmcp-tid.service; do case "$(/usr/bin/systemctl show "$u" -p ActiveState --value)" in active|activating|reloading|deactivating) exit 1 ;; esac; done; exit 0'
+
 ExecStart=/usr/local/bin/kernel-lore-sync --with-over
 
 # Tighter budget than the old grokmirror unit because we no longer

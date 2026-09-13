@@ -1,0 +1,72 @@
+[Unit]
+StartLimitBurst=4
+StartLimitIntervalSec=3600
+Description=kernel-lore-mcp: rebuild derived tiers (tid + path_vocab + BM25)
+Documentation=https://github.com/mjbommar/kernel-lore-mcp/blob/main/docs/ops/update-cadence.md
+After=klmcp-sync.service
+
+[Service]
+# `kernel-lore-sync` defers tid, path_vocab, and BM25 on every tick, so
+# without this unit those tiers go stale against newly ingested mail while
+# the metadata tier keeps moving. Rebuilds read the local compressed store
+# — nothing is refetched from lore.
+Type=oneshot
+User=kernel-lore-mcp
+Group=kernel-lore-mcp
+EnvironmentFile=/etc/kernel-lore-mcp/env
+
+# The env file sizes the BM25 writer for a 5-minute tick. A full rebuild of
+# millions of documents is worth real cores and buffer.
+Environment=KLMCP_BM25_WRITER_THREADS=4
+Environment=KLMCP_BM25_WRITER_MEMORY_MB=1024
+
+# A sync tick holds the writer lock for seconds; landing on it exits 1,
+# which systemd records as a failure. An ExecCondition that exits 1-254
+# makes systemd skip the run and log a condition miss instead.
+#
+# Match on ActiveState rather than `is-active --quiet`: klmcp-sync is
+# Type=oneshot, so while it runs its state is "activating", never "active",
+# and `is-active --quiet` exits non-zero for "activating" — a negated
+# is-active reads that as "idle, go ahead" and walks straight into the held
+# lock. Treat anything but a settled inactive/failed as the lock being taken.
+ExecCondition=/bin/sh -c 'case "$(/usr/bin/systemctl show klmcp-sync.service -p ActiveState --value)" in active|activating|reloading|deactivating) exit 1 ;; *) exit 0 ;; esac'
+
+ExecStart=/usr/local/bin/kernel-lore-reindex --all
+
+# `--tier bm25` updates the on-disk index and marker, but a long-lived
+# serving process may keep the old tantivy reader until it restarts.
+# Upstream says so in the tool's own --help.
+ExecStartPost=/usr/bin/systemctl restart klmcp-mcp.service
+
+# Derived rebuilds are bulk IO against the same disk the server reads from.
+Nice=15
+IOSchedulingClass=idle
+
+CPUQuota=400%
+# Deliberately far above klmcp-sync's 4G. Measured on a 7.25M-row corpus,
+# the tid backfill alone peaks at 6.2G; a full --all run needs headroom on
+# top of that, and swapping a rebuild onto disk is the worst possible place
+# to spend IO.
+MemoryMax=12G
+
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/var/lib/kernel-lore-mcp
+ReadOnlyPaths=/etc/kernel-lore-mcp
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+
+# The ExecCondition closes the common case, but a tick can still take the
+# lock in the race window between the check and the open. Ticks finish in
+# seconds, so a short bounded retry beats leaving the tiers stale for a day.
+Restart=on-failure
+RestartSec=300
+SuccessExitStatus=0

@@ -1,0 +1,16 @@
+[Unit]
+Description=kernel-lore-mcp: daily derived-tier rebuild
+Documentation=https://github.com/mjbommar/kernel-lore-mcp/blob/main/docs/ops/update-cadence.md
+Requires=klmcp-reindex.service
+
+[Timer]
+# 04:30 local: off the 5-min sync grid and away from working hours, since
+# the run holds the writer lock long enough to suppress several ticks.
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=10m
+Persistent=true
+
+Unit=klmcp-reindex.service
+
+[Install]
+WantedBy=timers.target

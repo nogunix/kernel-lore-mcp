@@ -70,11 +70,67 @@ from `state/sync.json`.
 
 ## Reindex cadence
 
-Derived rebuilds from local data:
-- On-demand when schema changes.
-- Expected frequency: once per quarter in early life, then rare.
-- Use `kernel-lore-reindex` for `tid`, `path_vocab`, and BM25.
+`kernel-lore-sync` defers `tid`, `path_vocab`, and BM25 on every tick,
+so these tiers need their own timers or they drift behind the metadata
+tier that keeps moving underneath them. Rebuilds read the local
+compressed store — nothing is refetched from lore.
+
+- `klmcp-reindex.timer` fires **daily at 04:30 local** and runs
+  `kernel-lore-reindex --all`.
+- `klmcp-tid.timer` fires **hourly** and runs
+  `kernel-lore-reindex --tier tid`.
+- Plus on-demand whenever the schema changes.
 - Documented in [`../indexing/compressed-store.md`](../indexing/compressed-store.md).
+
+### Why `tid` gets its own hourly timer
+
+`lore_thread` resolves a thread with a single indexed `scan_eq(Tid)`
+against `over.db`. Sync writes rows with `tid` NULL, and until a rebuild
+backfills the column the tool falls back to a BFS over the whole metadata
+tier — correct, but on a real corpus it exceeds the server's wall-clock
+cap and the call fails outright:
+
+```
+[query_timeout] query exceeded the 5000 ms wall-clock cap
+```
+
+Point lookups and subject scans keep working throughout, so the failure
+reads like a broken index rather than staleness, and it self-heals at
+04:30 only to come back as the day's mail lands. On a 17.6M-message
+corpus that meant thread queries were broken against same-day mail for
+most of the working day.
+
+Backfilling `tid` alone is cheap enough to run hourly — measured on a
+7.25M-row corpus, 2m38s warm / 5m22s cold, 6.2 GB peak RSS — while a
+full `--all` run is tens of minutes because of BM25. `path_vocab` and
+BM25 stay on the daily timer: being a few generations stale there
+degrades gracefully instead of failing.
+
+### Writer-lock contention between the timers
+
+All three units take the same exclusive `flock` on `state/writer.lock`,
+and a run that lands on a held lock exits 1 — which systemd records as a
+unit failure, burying real faults in the journal. Each unit therefore
+carries an `ExecCondition` that skips the run when a lock holder is
+active, so systemd logs a condition miss instead:
+
+- `klmcp-sync` skips under `klmcp-reindex` and `klmcp-tid`.
+- `klmcp-tid` skips under `klmcp-sync` and `klmcp-reindex` (`--all`
+  rebuilds `tid` itself, so skipping under it loses nothing).
+- `klmcp-reindex` skips under `klmcp-sync`.
+
+Match on `ActiveState`, not `systemctl is-active --quiet`: these units
+are `Type=oneshot`, so while one runs its state is `activating`, never
+`active`. `is-active --quiet` exits non-zero for `activating`, so a
+negated `is-active` guard reads that as "idle, go ahead" and walks
+straight into the held lock — the exact window the guard exists to
+cover. Treat anything but a settled `inactive`/`failed` as taken.
+
+`klmcp-reindex` restarts `klmcp-mcp` when it finishes, because tantivy
+may hold a cached BM25 reader until the process restarts. `klmcp-tid`
+deliberately does not: `tid` is read out of `over.db` per query and a
+running server picks the backfill up as-is, so an hourly restart would
+drop live MCP sessions for nothing.
 
 ## Manifest re-fetch
 
