@@ -354,7 +354,10 @@ fn fetch_existing_shard(url: &str, local: &Path) -> Result<usize> {
     let remote = repo
         .remote_at(url)
         .map_err(|e| Error::Sync(format!("remote_at {url}: {e}")))?
-        .with_refspecs(["+refs/heads/*:refs/heads/*"], gix::remote::Direction::Fetch)
+        .with_refspecs(
+            ["+refs/heads/*:refs/heads/*"],
+            gix::remote::Direction::Fetch,
+        )
         .map_err(|e| Error::Sync(format!("refspecs {url}: {e}")))?;
     let connection = remote
         .connect(gix::remote::Direction::Fetch)
