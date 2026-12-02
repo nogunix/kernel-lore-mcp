@@ -59,8 +59,8 @@ for b in "${bins[@]}"; do
     install -m 755 "target/release/$b" "$staged_dir/$b"
 done
 
-echo "[install] uv tool install --reinstall ."
-uv tool install --reinstall .
+echo "[install] uv tool install --reinstall --python-preference only-managed ."
+uv tool install --reinstall --python-preference only-managed .
 
 echo "[install] installing the watchdog alongside them"
 install -m 755 scripts/klmcp-watchdog.py "$HOME/.local/bin/klmcp-watchdog"
