@@ -1712,18 +1712,62 @@ impl OverDb {
     /// Batched point lookup. Returns one entry per *distinct*
     /// canonical message-id; cross-posts collapse to the freshest.
     pub fn get_many(&self, message_ids: &[String]) -> Result<HashMap<String, MessageRow>> {
+        self.get_many_in_list(message_ids, None)
+    }
+
+    /// Batched point lookup, optionally restricted to a single list.
+    ///
+    /// When `list_filter` is `Some`, only rows belonging to that list
+    /// are returned so cross-posted messages hydrate with the
+    /// requested list instead of collapsing to whichever copy happens
+    /// to win `freshest()` and then getting dropped by a downstream
+    /// `row.list == list` check.
+    pub fn get_many_in_list(
+        &self,
+        message_ids: &[String],
+        list_filter: Option<&str>,
+    ) -> Result<HashMap<String, MessageRow>> {
         let mut out: HashMap<String, MessageRow> = HashMap::with_capacity(message_ids.len());
         if message_ids.is_empty() {
             return Ok(out);
         }
-        for chunk in message_ids.chunks(SQLITE_PARAM_LIMIT) {
+        let chunk_size = if list_filter.is_some() {
+            SQLITE_PARAM_LIMIT.saturating_sub(1).max(1)
+        } else {
+            SQLITE_PARAM_LIMIT
+        };
+        for chunk in message_ids.chunks(chunk_size) {
             let placeholders = (1..=chunk.len())
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            let sql = format!("{SELECT_COLS_BASE} WHERE message_id IN ({placeholders})");
+            let (sql, params): (String, Vec<rusqlite::types::Value>) = if let Some(list) =
+                list_filter
+            {
+                let list_idx = chunk.len() + 1;
+                let mut p: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|s| rusqlite::types::Value::Text(s.clone()))
+                    .collect();
+                p.push(rusqlite::types::Value::Text(list.to_owned()));
+                (
+                    format!(
+                        "{SELECT_COLS_BASE} WHERE message_id IN ({placeholders}) AND list = ?{list_idx}"
+                    ),
+                    p,
+                )
+            } else {
+                let p: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|s| rusqlite::types::Value::Text(s.clone()))
+                    .collect();
+                (
+                    format!("{SELECT_COLS_BASE} WHERE message_id IN ({placeholders})"),
+                    p,
+                )
+            };
             let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+            let mut rows = stmt.query(params_from_iter(params.iter()))?;
             while let Some(r) = rows.next()? {
                 let mr = row_to_message(r)?;
                 let key = mr.message_id.clone();
@@ -1736,6 +1780,65 @@ impl OverDb {
                     }
                 }
             }
+        }
+        Ok(out)
+    }
+
+    /// Return up to `limit` message-ids matching `(list_filter,
+    /// since_unix_ns, until_unix_ns)` ordered newest-first.
+    ///
+    /// Uses the `over_list_date` or `over_date` index directly and
+    /// skips `ddd` blob decompression. Used by `Reader::prose_search_windowed`
+    /// to push selective date windows into tantivy as a `TermSetQuery`
+    /// instead of starving on post-filtering top-K BM25 hits.
+    pub fn message_ids_in_window(
+        &self,
+        list_filter: Option<&str>,
+        since_unix_ns: Option<i64>,
+        until_unix_ns: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(list) = list_filter {
+            params.push(rusqlite::types::Value::Text(list.to_owned()));
+            clauses.push(format!("list = ?{}", params.len()));
+        }
+        if let Some(since) = since_unix_ns {
+            params.push(rusqlite::types::Value::Integer(since));
+            clauses.push(format!("date_unix_ns >= ?{}", params.len()));
+        }
+        if let Some(until) = until_unix_ns {
+            params.push(rusqlite::types::Value::Integer(until));
+            clauses.push(format!("date_unix_ns < ?{}", params.len()));
+        }
+        params.push(rusqlite::types::Value::Integer(
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ));
+        let limit_idx = params.len();
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT message_id FROM over{where_sql} ORDER BY date_unix_ns DESC LIMIT ?{limit_idx}"
+        );
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(params.iter()))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            if out.len().is_multiple_of(1024) {
+                crate::timeout::check_request_deadline()?;
+            }
+            let mid: String = r.get(0)?;
+            out.push(mid);
         }
         Ok(out)
     }
@@ -3351,5 +3454,43 @@ mod tests {
         let blob = encode_ddd(&payload).unwrap();
         let back = decode_ddd(&blob).unwrap();
         assert_eq!(payload, back);
+    }
+
+    #[test]
+    fn get_many_in_list_preserves_requested_list_on_cross_post() {
+        let mut db = OverDb::open_in_memory().unwrap();
+        let r1 = sample_row("<cross@x>", "kvm", 1_000, "u@x");
+        let r2 = sample_row("<cross@x>", "lkml", 5_000, "u@x");
+        db.insert_batch(&[r1, r2]).unwrap();
+
+        let got = db
+            .get_many_in_list(&["<cross@x>".to_string()], Some("kvm"))
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got["<cross@x>"].list, "kvm");
+        assert_eq!(got["<cross@x>"].date_unix_ns, Some(1_000));
+    }
+
+    #[test]
+    fn message_ids_in_window_filters_by_list_and_bounds() {
+        let mut db = OverDb::open_in_memory().unwrap();
+        db.insert_batch(&[
+            sample_row("<old@x>", "kvm", 100, "u@x"),
+            sample_row("<in1@x>", "kvm", 200, "u@x"),
+            sample_row("<in2@x>", "kvm", 300, "u@x"),
+            sample_row("<other@x>", "lkml", 250, "u@x"),
+            sample_row("<after@x>", "kvm", 400, "u@x"),
+        ])
+        .unwrap();
+
+        let kvm_win = db
+            .message_ids_in_window(Some("kvm"), Some(200), Some(400), 10)
+            .unwrap();
+        assert_eq!(kvm_win, vec!["<in2@x>", "<in1@x>"]);
+
+        let all_win = db
+            .message_ids_in_window(None, Some(200), Some(350), 2)
+            .unwrap();
+        assert_eq!(all_win, vec!["<in2@x>", "<other@x>"]);
     }
 }

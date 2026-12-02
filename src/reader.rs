@@ -2034,8 +2034,65 @@ impl Reader {
         list_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(MessageRow, f32)>> {
+        self.prose_search_windowed(query, list_filter, None, None, limit)
+    }
+
+    /// Like `prose_search_filtered`, plus optional `since_unix_ns` /
+    /// `until_unix_ns` date bounds.
+    ///
+    /// Tantivy's BM25 schema does not store a date field, so a naive
+    /// post-filter over top-`limit` BM25 hits starves whenever older
+    /// mail dominates the term's scores (e.g. `EVENTINJ since:2026-12-02
+    /// list:kvm` returns 0 hits even when matching mail landed today).
+    ///
+    /// Two-branch strategy (zero on-disk schema change):
+    ///   1. Selective window (`over.db` has ≤ `MAX_BM25_WINDOW_MIDS`
+    ///      rows in `(list, since, until)`): push the exact message-id
+    ///      set into tantivy via `TermSetQuery`. Exact, zero starvation.
+    ///   2. Wide window (> `MAX_BM25_WINDOW_MIDS` rows, or no `over.db`):
+    ///      over-fetch from tantivy up to `MAX_BM25_OVERFETCH` and
+    ///      filter by `(since, until)` before truncating to `limit`.
+    pub fn prose_search_windowed(
+        &self,
+        query: &str,
+        list_filter: Option<&str>,
+        since_unix_ns: Option<i64>,
+        until_unix_ns: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(MessageRow, f32)>> {
+        const MAX_BM25_WINDOW_MIDS: usize = 10_000;
+        const MAX_BM25_OVERFETCH: usize = 5_000;
+
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let bm = self.bm25()?;
-        let top = bm.search_filtered(query, list_filter, limit)?;
+        let has_time_bound = since_unix_ns.is_some() || until_unix_ns.is_some();
+
+        let top = if has_time_bound {
+            let window_mids = self
+                .with_over(|db| {
+                    db.message_ids_in_window(
+                        list_filter,
+                        since_unix_ns,
+                        until_unix_ns,
+                        MAX_BM25_WINDOW_MIDS + 1,
+                    )
+                })
+                .transpose()?;
+            match window_mids {
+                Some(mids) if mids.is_empty() => return Ok(Vec::new()),
+                Some(mids) if mids.len() <= MAX_BM25_WINDOW_MIDS => {
+                    bm.search_filtered_with_mids(query, list_filter, Some(&mids), limit)?
+                }
+                _ => {
+                    let fetch_limit = limit.saturating_mul(20).clamp(500, MAX_BM25_OVERFETCH);
+                    bm.search_filtered(query, list_filter, fetch_limit)?
+                }
+            }
+        } else {
+            bm.search_filtered(query, list_filter, limit)?
+        };
         if top.is_empty() {
             return Ok(Vec::new());
         }
@@ -2055,7 +2112,7 @@ impl Reader {
         let ids: Vec<String> = top.iter().map(|(m, _)| m.clone()).collect();
         let mut rows: Vec<MessageRow> = Vec::new();
         let mut missing: std::collections::HashSet<String> = std::collections::HashSet::new();
-        if let Some(res) = self.with_over(|db| db.get_many(&ids)) {
+        if let Some(res) = self.with_over(|db| db.get_many_in_list(&ids, list_filter)) {
             let map = res?;
             for mid in &ids {
                 match map.get(mid) {
@@ -2070,7 +2127,7 @@ impl Reader {
         }
         if !missing.is_empty() {
             self.scan(
-                |r| missing.contains(&r.message_id),
+                |r| missing.contains(&r.message_id) && list_filter.is_none_or(|l| r.list == l),
                 |r| {
                     rows.push(r);
                     true
@@ -2079,6 +2136,11 @@ impl Reader {
         }
         let mut scored: Vec<(MessageRow, f32)> = rows
             .into_iter()
+            .filter(|r| {
+                since_unix_ns.is_none_or(|s| r.date_unix_ns.is_some_and(|d| d >= s))
+                    && until_unix_ns.is_none_or(|u| r.date_unix_ns.is_some_and(|d| d < u))
+                    && list_filter.is_none_or(|l| r.list == l)
+            })
             .filter_map(|r| wanted.get(&r.message_id).map(|s| (r, *s)))
             .collect();
         scored.sort_by(|(_, a), (_, b)| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));

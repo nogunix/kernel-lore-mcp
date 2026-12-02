@@ -379,7 +379,13 @@ pub fn dispatch(
             return Ok((None, None));
         }
         let (q, hyphen_split) = rewrite_free_text_for_bm25(&parsed.free_text);
-        let scored = reader.prose_search_filtered(&q, parsed.list.as_deref(), limit * 2)?;
+        let scored = reader.prose_search_windowed(
+            &q,
+            parsed.list.as_deref(),
+            parsed.since_unix_ns,
+            parsed.until_unix_ns,
+            limit * 2,
+        )?;
         let rows: Vec<MessageRow> = scored.into_iter().map(|(r, _)| r).collect();
         Ok((Some(rows), Some(hyphen_split)))
     };

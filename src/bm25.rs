@@ -382,7 +382,27 @@ impl BmReader {
         list_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, f32)>> {
-        if query.trim().is_empty() {
+        self.search_filtered_with_mids(query, list_filter, None, limit)
+    }
+
+    /// Like `search_filtered` with an optional tantivy-side allowlist
+    /// of `message_id`s (`TermSetQuery`). Used to push selective date
+    /// windows from `over.db` into tantivy so BM25 only scores
+    /// documents inside the requested window instead of starving on
+    /// post-filtering.
+    pub fn search_filtered_with_mids(
+        &self,
+        query: &str,
+        list_filter: Option<&str>,
+        allowed_mids: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<(String, f32)>> {
+        if query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(mids) = allowed_mids
+            && mids.is_empty()
+        {
             return Ok(Vec::new());
         }
         if query.contains('"') {
@@ -410,19 +430,27 @@ impl BmReader {
             .parse_query(query)
             .map_err(|e| Error::QueryParse(format!("parse {query:?}: {e}")))?;
 
-        // When a list filter is present, combine the text query with
-        // a TermQuery on the `list` field. This filters at the
-        // tantivy level so the top-N results are all from the right
-        // list — no post-filter starvation.
-        let q: Box<dyn tantivy::query::Query> = if let Some(list_name) = list_filter {
-            use tantivy::query::{BooleanQuery, Occur, TermQuery};
+        // Combine any tantivy-side filters (list, allowed_mids) with
+        // the text query via BooleanQuery so top-N scoring runs only
+        // over matching candidates — no post-filter starvation.
+        let q: Box<dyn tantivy::query::Query> = if list_filter.is_some() || allowed_mids.is_some() {
+            use tantivy::query::{BooleanQuery, Occur, TermQuery, TermSetQuery};
             use tantivy::schema::IndexRecordOption as IRO;
-            let list_term =
-                tantivy::Term::from_field_text(self.schema.list, &list_name.to_lowercase());
-            Box::new(BooleanQuery::new(vec![
-                (Occur::Must, text_query),
-                (Occur::Must, Box::new(TermQuery::new(list_term, IRO::Basic))),
-            ]))
+
+            let mut clauses: Vec<(Occur, Box<dyn tantivy::query::Query>)> =
+                vec![(Occur::Must, text_query)];
+            if let Some(list_name) = list_filter {
+                let list_term =
+                    tantivy::Term::from_field_text(self.schema.list, &list_name.to_lowercase());
+                clauses.push((Occur::Must, Box::new(TermQuery::new(list_term, IRO::Basic))));
+            }
+            if let Some(mids) = allowed_mids {
+                let terms = mids
+                    .iter()
+                    .map(|m| tantivy::Term::from_field_text(self.schema.message_id, m));
+                clauses.push((Occur::Must, Box::new(TermSetQuery::new(terms))));
+            }
+            Box::new(BooleanQuery::new(clauses))
         } else {
             text_query
         };
@@ -567,5 +595,46 @@ mod tests {
                 "baz".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn search_filtered_with_mids_restricts_candidates_without_starvation() {
+        let d = tempdir().unwrap();
+        {
+            let mut w = BmWriter::open(d.path()).unwrap();
+            // Add many higher-scoring docs outside the allowlist so a
+            // naive top-1 post-filter would starve.
+            for i in 0..10 {
+                w.add(
+                    &format!("<old-{i}@x>"),
+                    "kvm",
+                    Some("eventinj eventinj eventinj"),
+                    "eventinj eventinj eventinj",
+                )
+                .unwrap();
+            }
+            w.add(
+                "<recent@x>",
+                "kvm",
+                Some("KVM: nSVM: Reject EVENTINJ"),
+                "reject eventinj in L2",
+            )
+            .unwrap();
+            w.commit().unwrap();
+        }
+        let r = BmReader::open(d.path()).unwrap();
+
+        let allow = vec!["<recent@x>".to_owned()];
+        let hits = r
+            .search_filtered_with_mids("EVENTINJ", Some("kvm"), Some(&allow), 1)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "<recent@x>");
+
+        // Empty allowlist short-circuits cleanly.
+        let empty = r
+            .search_filtered_with_mids("EVENTINJ", Some("kvm"), Some(&[]), 5)
+            .unwrap();
+        assert!(empty.is_empty());
     }
 }
